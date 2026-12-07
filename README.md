@@ -78,3 +78,19 @@ Run `npm test` and `npx tsc --noEmit` after changing rules or tokens.
 | `LOW_CONTRAST` | 1.4.3 Contrast (Minimum) | Known `text-*` and `bg-*` token pairs below 4.5:1 for normal text or 3:1 for large text. |
 
 Contrast checks only work for literal class strings and colors present in `TOKEN_HEX_MAP`. They use a white canvas fallback if no known ancestor background is found.
+
+## Example Agent Run
+
+These screenshots show the `TeamInviteCard.tsx` example before the audit, the agent's terminal output, and the resulting component after remediation.
+
+### Before
+
+![TeamInviteCard component before the accessibility audit](./BeforeWCAG.png)
+
+### Agent Output
+
+![Terminal output from the WCAG accessibility agent](./WCAGAgentOutput.png)
+
+### After
+
+![TeamInviteCard component after the agent's proposed fixes](./AfterWCAGAgent.png)
