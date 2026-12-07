@@ -4,6 +4,10 @@ import * as ts from 'typescript';
 import { ToolLoopAgent, tool, stepCountIs } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
+import { DESIGN_TOKENS } from './src/config/design-tokens.js';
+import { scanJsxAccessibility } from './src/rules/index.js';
+
+export type { AuditIssue } from './src/rules/index.js';
 
 const google = createGoogleGenerativeAI({
   apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? '',
@@ -11,381 +15,8 @@ const google = createGoogleGenerativeAI({
 
 const dryRun = process.argv.includes('--dry-run');
 
-export interface AuditIssue {
-  rule: string;
-  wcag: string;
-  line: number;
-  message: string;
-}
-
-const TOKEN_HEX_MAP: Record<string, string> = {
-  'bg-white': '#ffffff',
-  'bg-slate-50': '#f8fafc',
-  'bg-indigo-600': '#4f46e5',
-  'bg-indigo-700': '#4338ca',
-  'text-white': '#ffffff',
-  'text-slate-900': '#0f172a',
-  'text-slate-800': '#1e293b',
-  'text-slate-700': '#334155',
-  'text-slate-600': '#475569',
-  'text-slate-400': '#94a3b8',
-};
-
-function hexToRgb(hex: string): [number, number, number] | null {
-  const clean = hex.replace('#', '');
-  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
-  return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16),
-  ];
-}
-
-function relativeLuminance(hex: string): number | null {
-  const rgb = hexToRgb(hex);
-  if (!rgb) return null;
-  const [r = 0, g = 0, b = 0] = rgb.map((channel) => {
-    const srgb = channel / 255;
-    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function getContrastRatio(fgHex: string, bgHex: string): number | null {
-  const l1 = relativeLuminance(fgHex);
-  const l2 = relativeLuminance(bgHex);
-  if (l1 === null || l2 === null) return null;
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
-function getClassTokens(opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement): string[] {
-  const classAttr = getJsxAttribute(opening, 'className') ?? getJsxAttribute(opening, 'class');
-  if (!classAttr?.initializer) return [];
-
-  if (ts.isStringLiteral(classAttr.initializer)) {
-    return classAttr.initializer.text.trim().split(/\s+/).filter(Boolean);
-  }
-
-  if (ts.isJsxExpression(classAttr.initializer) && classAttr.initializer.expression) {
-    const expr = classAttr.initializer.expression;
-    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
-      return expr.text.trim().split(/\s+/).filter(Boolean);
-    }
-  }
-
-  return [];
-}
-
-function findNearestAncestorBgHex(node: ts.Node): string | undefined {
-  let current: ts.Node | undefined = node.parent;
-  while (current) {
-    if (ts.isJsxElement(current)) {
-      const classes = current.openingElement.attributes.properties
-        .filter(
-          (p): p is ts.JsxAttribute =>
-            ts.isJsxAttribute(p) &&
-            (getJsxAttributeName(p.name) === 'className' || getJsxAttributeName(p.name) === 'class')
-        )
-        .flatMap((p) => {
-          if (!p.initializer) return [];
-          if (ts.isStringLiteral(p.initializer)) return p.initializer.text.split(/\s+/);
-          if (
-            ts.isJsxExpression(p.initializer) &&
-            p.initializer.expression &&
-            ts.isStringLiteral(p.initializer.expression)
-          ) {
-            return p.initializer.expression.text.split(/\s+/);
-          }
-          return [];
-        });
-
-      for (const cls of classes) {
-        const mapped = TOKEN_HEX_MAP[cls];
-        if (mapped && cls.startsWith('bg-')) {
-          return mapped;
-        }
-      }
-    }
-    current = current.parent;
-  }
-  return '#ffffff'; // Default light canvas fallback
-}
-
-
 // ---------------------------------------------------------------------------
-// 1. AST Inspection Helpers & Deterministic WCAG / ARIA Rules
-// ---------------------------------------------------------------------------
-
-function getJsxAttributeName(name: ts.JsxAttributeName): string {
-  if (ts.isIdentifier(name)) {
-    return name.text;
-  }
-  return `${name.namespace.text}:${name.name.text}`;
-}
-
-function getJsxAttribute(
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-  attrName: string
-): ts.JsxAttribute | undefined {
-  for (const prop of opening.attributes.properties) {
-    if (ts.isJsxAttribute(prop) && getJsxAttributeName(prop.name) === attrName) {
-      return prop;
-    }
-  }
-  return undefined;
-}
-
-function getStringLiteralAttr(
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-  attrName: string
-): string | undefined {
-  const attr = getJsxAttribute(opening, attrName);
-  if (!attr?.initializer) return undefined;
-  if (ts.isStringLiteral(attr.initializer)) {
-    return attr.initializer.text;
-  }
-  if (
-    ts.isJsxExpression(attr.initializer) &&
-    attr.initializer.expression &&
-    ts.isStringLiteral(attr.initializer.expression)
-  ) {
-    return attr.initializer.expression.text;
-  }
-  return undefined;
-}
-
-function getNumericLiteralAttr(
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-  attrName: string
-): number | undefined {
-  const attr = getJsxAttribute(opening, attrName);
-  if (!attr?.initializer) return undefined;
-
-  if (ts.isStringLiteral(attr.initializer)) {
-    const parsed = Number(attr.initializer.text);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-
-  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-    const expr = attr.initializer.expression;
-    if (ts.isNumericLiteral(expr)) {
-      return Number(expr.text);
-    }
-    if (
-      ts.isPrefixUnaryExpression(expr) &&
-      expr.operator === ts.SyntaxKind.MinusToken &&
-      ts.isNumericLiteral(expr.operand)
-    ) {
-      return -Number(expr.operand.text);
-    }
-  }
-
-  return undefined;
-}
-
-function isInsideLabelElement(node: ts.Node): boolean {
-  let current: ts.Node | undefined = node.parent;
-  while (current) {
-    if (ts.isJsxElement(current)) {
-      const tag = current.openingElement.tagName.getText();
-      if (tag === 'label') return true;
-    }
-    current = current.parent;
-  }
-  return false;
-}
-
-function scanJsxAccessibility(sourceCode: string, fileName = 'component.tsx'): AuditIssue[] {
-  const sourceFile = ts.createSourceFile(
-    fileName,
-    sourceCode,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TSX
-  );
-
-  const issues: AuditIssue[] = [];
-  const nonInteractiveTags = new Set(['div', 'span', 'p', 'section', 'article']);
-  const focusableTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
-  const headingTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
-
-  function checkOpeningElement(
-    opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-    parentElement?: ts.JsxElement
-  ) {
-    const tagName = opening.tagName.getText(sourceFile);
-    const line = sourceFile.getLineAndCharacterOfPosition(opening.getStart(sourceFile)).line + 1;
-
-    // 1. Missing alt on <img> (WCAG 1.1.1)
-    if (tagName === 'img' && !getJsxAttribute(opening, 'alt')) {
-      issues.push({
-        rule: 'MISSING_ALT',
-        wcag: '1.1.1 Non-text Content',
-        line,
-        message: '<img> element is missing an alt attribute (use descriptive text or alt="" if decorative).',
-      });
-    }
-
-    // 2. Inline style={{...}} overrides bypassing design tokens
-    if (getJsxAttribute(opening, 'style')) {
-      issues.push({
-        rule: 'INLINE_STYLE',
-        wcag: 'Design System Token Compliance',
-        line,
-        message: `<${tagName}> uses inline style={{...}}; replace with approved design-system utility classes.`,
-      });
-    }
-
-    // 3. Unlabeled form controls (WCAG 1.3.1 / 4.1.2)
-    if (tagName === 'input' || tagName === 'select' || tagName === 'textarea') {
-      const inputType = getStringLiteralAttr(opening, 'type');
-      if (inputType !== 'hidden') {
-        const hasAriaLabel = Boolean(getJsxAttribute(opening, 'aria-label'));
-        const hasAriaLabelledBy = Boolean(getJsxAttribute(opening, 'aria-labelledby'));
-        const hasId = Boolean(getJsxAttribute(opening, 'id'));
-        const wrappedInLabel = isInsideLabelElement(opening);
-
-        if (!hasAriaLabel && !hasAriaLabelledBy && !hasId && !wrappedInLabel) {
-          issues.push({
-            rule: 'MISSING_FORM_LABEL',
-            wcag: '1.3.1 Info and Relationships / 4.1.2 Name, Role, Value',
-            line,
-            message: `<${tagName}> lacks an associated <label>, id, aria-label, or aria-labelledby.`,
-          });
-        }
-      }
-    }
-
-    // 4. Explicit button type attribute
-    if (tagName === 'button' && !getJsxAttribute(opening, 'type')) {
-      issues.push({
-        rule: 'MISSING_BUTTON_TYPE',
-        wcag: '4.1.2 Name, Role, Value',
-        line,
-        message: '<button> is missing an explicit type attribute (e.g. type="button" or type="submit").',
-      });
-    }
-
-    // 5. Clickable non-interactive elements (WCAG 2.1.1 / 4.1.2)
-    if (nonInteractiveTags.has(tagName) && getJsxAttribute(opening, 'onClick')) {
-      const hasRole = Boolean(getJsxAttribute(opening, 'role'));
-      const hasKeyboardHandler = Boolean(
-        getJsxAttribute(opening, 'onKeyDown') || getJsxAttribute(opening, 'onKeyUp')
-      );
-      if (!hasRole || !hasKeyboardHandler) {
-        issues.push({
-          rule: 'NON_INTERACTIVE_CLICK',
-          wcag: '2.1.1 Keyboard / 4.1.2 Name, Role, Value',
-          line,
-          message: `<${tagName}> with onClick should be a native <button> or provide an interactive role and keyboard handler.`,
-        });
-      }
-    }
-
-    // 6. Positive tabIndex (WCAG 2.4.3)
-    const tabIndexVal = getNumericLiteralAttr(opening, 'tabIndex');
-    if (typeof tabIndexVal === 'number' && tabIndexVal > 0) {
-      issues.push({
-        rule: 'POSITIVE_TAB_INDEX',
-        wcag: '2.4.3 Focus Order',
-        line,
-        message: `Avoid tabIndex={${tabIndexVal}}; positive tabIndex values disrupt natural keyboard focus order.`,
-      });
-    }
-
-    // 7. aria-hidden="true" on focusable elements (WCAG 4.1.2)
-    const ariaHiddenVal = getStringLiteralAttr(opening, 'aria-hidden');
-    if (ariaHiddenVal === 'true') {
-      const isFocusable =
-        focusableTags.has(tagName) || (typeof tabIndexVal === 'number' && tabIndexVal >= 0);
-
-      if (isFocusable) {
-        issues.push({
-          rule: 'HIDDEN_FOCUSABLE',
-          wcag: '4.1.2 Name, Role, Value',
-          line,
-          message: `<${tagName}> sets aria-hidden="true" while remaining keyboard-focusable.`,
-        });
-      }
-    }
-
-    // 8. Redundant ARIA role on native semantic elements (WCAG 4.1.2)
-    const roleVal = getStringLiteralAttr(opening, 'role');
-    if (
-      (tagName === 'button' && roleVal === 'button') ||
-      (tagName === 'a' && roleVal === 'link')
-    ) {
-      issues.push({
-        rule: 'REDUNDANT_ROLE',
-        wcag: '4.1.2 Name, Role, Value',
-        line,
-        message: `<${tagName}> already has an implicit "${roleVal}" role; remove redundant role="${roleVal}".`,
-      });
-    }
-
-    // 9. Empty heading element (WCAG 1.3.1 / 2.4.6)
-    if (headingTags.has(tagName)) {
-      const hasAriaLabel = Boolean(
-        getJsxAttribute(opening, 'aria-label') || getJsxAttribute(opening, 'aria-labelledby')
-      );
-      const hasChildren = parentElement ? parentElement.children.length > 0 : false;
-      if (!hasChildren && !hasAriaLabel) {
-        issues.push({
-          rule: 'EMPTY_HEADING',
-          wcag: '2.4.6 Headings and Labels',
-          line,
-          message: `<${tagName}> has no text content or accessible label.`,
-        });
-      }
-    }
-
-    // 10. WCAG 2.2 contrast ratio check on known bg-* / text-* tokens (1.4.3)
-    const tokens = getClassTokens(opening);
-    const ownBgToken = tokens.find((t) => t.startsWith('bg-') && TOKEN_HEX_MAP[t]);
-    const textToken = tokens.find((t) => t.startsWith('text-') && TOKEN_HEX_MAP[t]);
-
-    const fgHex = textToken ? TOKEN_HEX_MAP[textToken] : undefined;
-    const bgHex = ownBgToken
-      ? TOKEN_HEX_MAP[ownBgToken]
-      : findNearestAncestorBgHex(opening);
-
-    if (fgHex && bgHex && textToken) {
-      const ratio = getContrastRatio(fgHex, bgHex);
-      const isLargeText =
-        tokens.includes('text-lg') ||
-        tokens.includes('text-xl') ||
-        tokens.includes('text-2xl') ||
-        headingTags.has(tagName);
-      const minRequired = isLargeText ? 3.0 : 4.5;
-
-      if (ratio !== null && ratio < minRequired) {
-        issues.push({
-          rule: 'LOW_CONTRAST',
-          wcag: '1.4.3 Contrast (Minimum)',
-          line,
-          message: `${textToken} has a contrast ratio of ${ratio.toFixed(2)}:1 (needs at least ${minRequired}:1 for WCAG AA). Pick a higher-contrast text token from lookupDesignTokens.`,
-        });
-      }
-    }
-  }
-
-  function visit(node: ts.Node) {
-    if (ts.isJsxElement(node)) {
-      checkOpeningElement(node.openingElement, node);
-    } else if (ts.isJsxSelfClosingElement(node)) {
-      checkOpeningElement(node);
-    }
-    ts.forEachChild(node, visit);
-  }
-
-  visit(sourceFile);
-  return issues;
-}
-
-// ---------------------------------------------------------------------------
-// 2. Agent Tools
+// 1. Agent Tools
 // ---------------------------------------------------------------------------
 
 const readComponentFile = tool({
@@ -432,34 +63,8 @@ const lookupDesignTokens = tool({
       .describe('Token category to query.'),
   }),
   execute: async ({ category = 'all' }) => {
-    const tokens = {
-      surface: {
-        card: 'rounded-xl border border-slate-200 bg-white p-6 shadow-sm',
-        muted: 'rounded-lg bg-slate-50 p-4 border border-slate-200',
-      },
-      text: {
-        heading: 'text-lg font-semibold text-slate-900',
-        body: 'text-sm text-slate-700',
-        muted: 'text-xs text-slate-600',
-      },
-      button: {
-        primary:
-          'inline-flex items-center justify-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
-        secondary:
-          'inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
-      },
-      form: {
-        label: 'block text-sm font-medium text-slate-800 mb-1',
-        input:
-          'block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-500',
-      },
-      focus: {
-        ring: 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
-      },
-    };
-
-    if (category === 'all') return tokens;
-    return { [category]: tokens[category] };
+    if (category === 'all') return DESIGN_TOKENS;
+    return { [category]: DESIGN_TOKENS[category] };
   },
 });
 
@@ -528,7 +133,7 @@ const applyVerifiedPatch = tool({
 });
 
 // ---------------------------------------------------------------------------
-// 3. Autonomous ToolLoopAgent Definition
+// 2. Autonomous ToolLoopAgent Definition
 // ---------------------------------------------------------------------------
 
 const agent = new ToolLoopAgent({
@@ -563,7 +168,7 @@ Follow this exact workflow for every target component file:
 });
 
 // ---------------------------------------------------------------------------
-// 4. CLI Entry Point
+// 3. CLI Entry Point
 // ---------------------------------------------------------------------------
 
 async function main() {

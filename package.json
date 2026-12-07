@@ -6,7 +6,9 @@
   "description": "Autonomous Frontend WCAG & Design-System Audit Agent built with TypeScript, Vercel AI SDK, and the TypeScript AST.",
   "scripts": {
     "wcag-audit": "npx tsx audit-agent.ts",
+    "wcag-audit:dry-run": "npx tsx audit-agent.ts --dry-run",
     "wcag-audit:write": "npx tsx audit-agent.ts --write",
+    "test": "tsx --test src/rules/index.test.ts",
     "step1": "npx tsx step1-contrast-agent.ts",
     "step2": "npx tsx step2-ast-inspector.ts",
     "step3": "npx tsx step3-verified-agent.ts"
