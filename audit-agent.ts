@@ -18,6 +18,102 @@ export interface AuditIssue {
   message: string;
 }
 
+const TOKEN_HEX_MAP: Record<string, string> = {
+  'bg-white': '#ffffff',
+  'bg-slate-50': '#f8fafc',
+  'bg-indigo-600': '#4f46e5',
+  'bg-indigo-700': '#4338ca',
+  'text-white': '#ffffff',
+  'text-slate-900': '#0f172a',
+  'text-slate-800': '#1e293b',
+  'text-slate-700': '#334155',
+  'text-slate-600': '#475569',
+  'text-slate-400': '#94a3b8',
+};
+
+function hexToRgb(hex: string): [number, number, number] | null {
+  const clean = hex.replace('#', '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex: string): number | null {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return null;
+  const [r = 0, g = 0, b = 0] = rgb.map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function getContrastRatio(fgHex: string, bgHex: string): number | null {
+  const l1 = relativeLuminance(fgHex);
+  const l2 = relativeLuminance(bgHex);
+  if (l1 === null || l2 === null) return null;
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function getClassTokens(opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement): string[] {
+  const classAttr = getJsxAttribute(opening, 'className') ?? getJsxAttribute(opening, 'class');
+  if (!classAttr?.initializer) return [];
+
+  if (ts.isStringLiteral(classAttr.initializer)) {
+    return classAttr.initializer.text.trim().split(/\s+/).filter(Boolean);
+  }
+
+  if (ts.isJsxExpression(classAttr.initializer) && classAttr.initializer.expression) {
+    const expr = classAttr.initializer.expression;
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+      return expr.text.trim().split(/\s+/).filter(Boolean);
+    }
+  }
+
+  return [];
+}
+
+function findNearestAncestorBgHex(node: ts.Node): string | undefined {
+  let current: ts.Node | undefined = node.parent;
+  while (current) {
+    if (ts.isJsxElement(current)) {
+      const classes = current.openingElement.attributes.properties
+        .filter(
+          (p): p is ts.JsxAttribute =>
+            ts.isJsxAttribute(p) &&
+            (getJsxAttributeName(p.name) === 'className' || getJsxAttributeName(p.name) === 'class')
+        )
+        .flatMap((p) => {
+          if (!p.initializer) return [];
+          if (ts.isStringLiteral(p.initializer)) return p.initializer.text.split(/\s+/);
+          if (
+            ts.isJsxExpression(p.initializer) &&
+            p.initializer.expression &&
+            ts.isStringLiteral(p.initializer.expression)
+          ) {
+            return p.initializer.expression.text.split(/\s+/);
+          }
+          return [];
+        });
+
+      for (const cls of classes) {
+        const mapped = TOKEN_HEX_MAP[cls];
+        if (mapped && cls.startsWith('bg-')) {
+          return mapped;
+        }
+      }
+    }
+    current = current.parent;
+  }
+  return '#ffffff'; // Default light canvas fallback
+}
+
+
 // ---------------------------------------------------------------------------
 // 1. AST Inspection Helpers & Deterministic WCAG / ARIA Rules
 // ---------------------------------------------------------------------------
@@ -244,6 +340,35 @@ function scanJsxAccessibility(sourceCode: string, fileName = 'component.tsx'): A
         });
       }
     }
+
+    // 10. WCAG 2.2 contrast ratio check on known bg-* / text-* tokens (1.4.3)
+    const tokens = getClassTokens(opening);
+    const ownBgToken = tokens.find((t) => t.startsWith('bg-') && TOKEN_HEX_MAP[t]);
+    const textToken = tokens.find((t) => t.startsWith('text-') && TOKEN_HEX_MAP[t]);
+
+    const fgHex = textToken ? TOKEN_HEX_MAP[textToken] : undefined;
+    const bgHex = ownBgToken
+      ? TOKEN_HEX_MAP[ownBgToken]
+      : findNearestAncestorBgHex(opening);
+
+    if (fgHex && bgHex && textToken) {
+      const ratio = getContrastRatio(fgHex, bgHex);
+      const isLargeText =
+        tokens.includes('text-lg') ||
+        tokens.includes('text-xl') ||
+        tokens.includes('text-2xl') ||
+        headingTags.has(tagName);
+      const minRequired = isLargeText ? 3.0 : 4.5;
+
+      if (ratio !== null && ratio < minRequired) {
+        issues.push({
+          rule: 'LOW_CONTRAST',
+          wcag: '1.4.3 Contrast (Minimum)',
+          line,
+          message: `${textToken} has a contrast ratio of ${ratio.toFixed(2)}:1 (needs at least ${minRequired}:1 for WCAG AA). Pick a higher-contrast text token from lookupDesignTokens.`,
+        });
+      }
+    }
   }
 
   function visit(node: ts.Node) {
@@ -424,6 +549,7 @@ Follow this exact workflow for every target component file:
    - Replace inline style={{...}} props with approved design-system Tailwind classes.
    - Remove positive tabIndex values (use 0 or -1), remove aria-hidden="true" from focusable controls, and strip redundant ARIA roles on native elements.
    - Preserve all existing component props, TypeScript types, state, and behavior.
+   - Fix any LOW_CONTRAST issues by choosing text-* tokens that meet WCAG 2.2 AA contrast (>= 4.5:1 normal text, >= 3:1 large text/headings) against the element's background.
 6. Call verifyPatch with patchedCode. If passed is false, fix the reported syntaxErrors or remainingIssues and re-verify until passed is true.
 7. Once verifyPatch returns passed: true, call applyVerifiedPatch with filePath and patchedCode.
 8. Give a concise summary of the WCAG rules fixed and note whether changes were written to disk or skipped due to --dry-run.`,
