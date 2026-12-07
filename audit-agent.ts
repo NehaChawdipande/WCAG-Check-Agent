@@ -1,6 +1,5 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { diff } from 'node:util';
 import * as ts from 'typescript';
 import { ToolLoopAgent, tool, stepCountIs } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
@@ -10,156 +9,375 @@ const google = createGoogleGenerativeAI({
   apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY ?? '',
 });
 
-// Track latest verified patch in memory so applyPatch can only write verified code
-let lastVerifiedPatch: { filePath: string; code: string; diff: string } | null = null;
 const dryRun = process.argv.includes('--dry-run');
 
-// 1. Deterministic JSX AST scanner
-function inspectJsxAst(tsxCode: string) {
+export interface AuditIssue {
+  rule: string;
+  wcag: string;
+  line: number;
+  message: string;
+}
+
+// ---------------------------------------------------------------------------
+// 1. AST Inspection Helpers & Deterministic WCAG / ARIA Rules
+// ---------------------------------------------------------------------------
+
+function getJsxAttributeName(name: ts.JsxAttributeName): string {
+  if (ts.isIdentifier(name)) {
+    return name.text;
+  }
+  return `${name.namespace.text}:${name.name.text}`;
+}
+
+function getJsxAttribute(
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+  attrName: string
+): ts.JsxAttribute | undefined {
+  for (const prop of opening.attributes.properties) {
+    if (ts.isJsxAttribute(prop) && getJsxAttributeName(prop.name) === attrName) {
+      return prop;
+    }
+  }
+  return undefined;
+}
+
+function getStringLiteralAttr(
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+  attrName: string
+): string | undefined {
+  const attr = getJsxAttribute(opening, attrName);
+  if (!attr?.initializer) return undefined;
+  if (ts.isStringLiteral(attr.initializer)) {
+    return attr.initializer.text;
+  }
+  if (
+    ts.isJsxExpression(attr.initializer) &&
+    attr.initializer.expression &&
+    ts.isStringLiteral(attr.initializer.expression)
+  ) {
+    return attr.initializer.expression.text;
+  }
+  return undefined;
+}
+
+function getNumericLiteralAttr(
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+  attrName: string
+): number | undefined {
+  const attr = getJsxAttribute(opening, attrName);
+  if (!attr?.initializer) return undefined;
+
+  if (ts.isStringLiteral(attr.initializer)) {
+    const parsed = Number(attr.initializer.text);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+
+  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+    const expr = attr.initializer.expression;
+    if (ts.isNumericLiteral(expr)) {
+      return Number(expr.text);
+    }
+    if (
+      ts.isPrefixUnaryExpression(expr) &&
+      expr.operator === ts.SyntaxKind.MinusToken &&
+      ts.isNumericLiteral(expr.operand)
+    ) {
+      return -Number(expr.operand.text);
+    }
+  }
+
+  return undefined;
+}
+
+function isInsideLabelElement(node: ts.Node): boolean {
+  let current: ts.Node | undefined = node.parent;
+  while (current) {
+    if (ts.isJsxElement(current)) {
+      const tag = current.openingElement.tagName.getText();
+      if (tag === 'label') return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+function scanJsxAccessibility(sourceCode: string, fileName = 'component.tsx'): AuditIssue[] {
   const sourceFile = ts.createSourceFile(
-    'Component.tsx',
-    tsxCode,
+    fileName,
+    sourceCode,
     ts.ScriptTarget.Latest,
     true,
     ts.ScriptKind.TSX
   );
 
-  const findings: Array<{ line: number; tag: string; issue: string }> = [];
+  const issues: AuditIssue[] = [];
+  const nonInteractiveTags = new Set(['div', 'span', 'p', 'section', 'article']);
+  const focusableTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
+  const headingTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
-  function visit(node: ts.Node) {
-    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      const tagName = node.tagName.getText(sourceFile);
-      const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+  function checkOpeningElement(
+    opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+    parentElement?: ts.JsxElement
+  ) {
+    const tagName = opening.tagName.getText(sourceFile);
+    const line = sourceFile.getLineAndCharacterOfPosition(opening.getStart(sourceFile)).line + 1;
 
-      const attrNames = node.attributes.properties
-        .filter(ts.isJsxAttribute)
-        .map((attr) => attr.name.getText(sourceFile));
+    // 1. Missing alt on <img> (WCAG 1.1.1)
+    if (tagName === 'img' && !getJsxAttribute(opening, 'alt')) {
+      issues.push({
+        rule: 'MISSING_ALT',
+        wcag: '1.1.1 Non-text Content',
+        line,
+        message: '<img> element is missing an alt attribute (use descriptive text or alt="" if decorative).',
+      });
+    }
 
-      if ((tagName === 'div' || tagName === 'span') && attrNames.includes('onClick')) {
-        findings.push({
-          line,
-          tag: tagName,
-          issue: `Clickable <${tagName}> lacks button semantics; use <button type="button">.`,
-        });
+    // 2. Inline style={{...}} overrides bypassing design tokens
+    if (getJsxAttribute(opening, 'style')) {
+      issues.push({
+        rule: 'INLINE_STYLE',
+        wcag: 'Design System Token Compliance',
+        line,
+        message: `<${tagName}> uses inline style={{...}}; replace with approved design-system utility classes.`,
+      });
+    }
+
+    // 3. Unlabeled form controls (WCAG 1.3.1 / 4.1.2)
+    if (tagName === 'input' || tagName === 'select' || tagName === 'textarea') {
+      const inputType = getStringLiteralAttr(opening, 'type');
+      if (inputType !== 'hidden') {
+        const hasAriaLabel = Boolean(getJsxAttribute(opening, 'aria-label'));
+        const hasAriaLabelledBy = Boolean(getJsxAttribute(opening, 'aria-labelledby'));
+        const hasId = Boolean(getJsxAttribute(opening, 'id'));
+        const wrappedInLabel = isInsideLabelElement(opening);
+
+        if (!hasAriaLabel && !hasAriaLabelledBy && !hasId && !wrappedInLabel) {
+          issues.push({
+            rule: 'MISSING_FORM_LABEL',
+            wcag: '1.3.1 Info and Relationships / 4.1.2 Name, Role, Value',
+            line,
+            message: `<${tagName}> lacks an associated <label>, id, aria-label, or aria-labelledby.`,
+          });
+        }
       }
+    }
 
-      if (attrNames.includes('style')) {
-        findings.push({
-          line,
-          tag: tagName,
-          issue: `Inline style prop found on <${tagName}>; replace with design-token Tailwind classes.`,
-        });
-      }
+    // 4. Explicit button type attribute
+    if (tagName === 'button' && !getJsxAttribute(opening, 'type')) {
+      issues.push({
+        rule: 'MISSING_BUTTON_TYPE',
+        wcag: '4.1.2 Name, Role, Value',
+        line,
+        message: '<button> is missing an explicit type attribute (e.g. type="button" or type="submit").',
+      });
+    }
 
-      if (tagName === 'img' && !attrNames.includes('alt')) {
-        findings.push({
+    // 5. Clickable non-interactive elements (WCAG 2.1.1 / 4.1.2)
+    if (nonInteractiveTags.has(tagName) && getJsxAttribute(opening, 'onClick')) {
+      const hasRole = Boolean(getJsxAttribute(opening, 'role'));
+      const hasKeyboardHandler = Boolean(
+        getJsxAttribute(opening, 'onKeyDown') || getJsxAttribute(opening, 'onKeyUp')
+      );
+      if (!hasRole || !hasKeyboardHandler) {
+        issues.push({
+          rule: 'NON_INTERACTIVE_CLICK',
+          wcag: '2.1.1 Keyboard / 4.1.2 Name, Role, Value',
           line,
-          tag: tagName,
-          issue: `<img> is missing an alt attribute.`,
+          message: `<${tagName}> with onClick should be a native <button> or provide an interactive role and keyboard handler.`,
         });
       }
     }
 
+    // 6. Positive tabIndex (WCAG 2.4.3)
+    const tabIndexVal = getNumericLiteralAttr(opening, 'tabIndex');
+    if (typeof tabIndexVal === 'number' && tabIndexVal > 0) {
+      issues.push({
+        rule: 'POSITIVE_TAB_INDEX',
+        wcag: '2.4.3 Focus Order',
+        line,
+        message: `Avoid tabIndex={${tabIndexVal}}; positive tabIndex values disrupt natural keyboard focus order.`,
+      });
+    }
+
+    // 7. aria-hidden="true" on focusable elements (WCAG 4.1.2)
+    const ariaHiddenVal = getStringLiteralAttr(opening, 'aria-hidden');
+    if (ariaHiddenVal === 'true') {
+      const isFocusable =
+        focusableTags.has(tagName) || (typeof tabIndexVal === 'number' && tabIndexVal >= 0);
+
+      if (isFocusable) {
+        issues.push({
+          rule: 'HIDDEN_FOCUSABLE',
+          wcag: '4.1.2 Name, Role, Value',
+          line,
+          message: `<${tagName}> sets aria-hidden="true" while remaining keyboard-focusable.`,
+        });
+      }
+    }
+
+    // 8. Redundant ARIA role on native semantic elements (WCAG 4.1.2)
+    const roleVal = getStringLiteralAttr(opening, 'role');
+    if (
+      (tagName === 'button' && roleVal === 'button') ||
+      (tagName === 'a' && roleVal === 'link')
+    ) {
+      issues.push({
+        rule: 'REDUNDANT_ROLE',
+        wcag: '4.1.2 Name, Role, Value',
+        line,
+        message: `<${tagName}> already has an implicit "${roleVal}" role; remove redundant role="${roleVal}".`,
+      });
+    }
+
+    // 9. Empty heading element (WCAG 1.3.1 / 2.4.6)
+    if (headingTags.has(tagName)) {
+      const hasAriaLabel = Boolean(
+        getJsxAttribute(opening, 'aria-label') || getJsxAttribute(opening, 'aria-labelledby')
+      );
+      const hasChildren = parentElement ? parentElement.children.length > 0 : false;
+      if (!hasChildren && !hasAriaLabel) {
+        issues.push({
+          rule: 'EMPTY_HEADING',
+          wcag: '2.4.6 Headings and Labels',
+          line,
+          message: `<${tagName}> has no text content or accessible label.`,
+        });
+      }
+    }
+  }
+
+  function visit(node: ts.Node) {
+    if (ts.isJsxElement(node)) {
+      checkOpeningElement(node.openingElement, node);
+    } else if (ts.isJsxSelfClosingElement(node)) {
+      checkOpeningElement(node);
+    }
     ts.forEachChild(node, visit);
   }
 
   visit(sourceFile);
-  return findings;
+  return issues;
 }
 
-// 2. Line-by-line diff using Node's built-in diff
-function computeLineDiff(original: string, patched: string): string {
-  const oldLines = original.split(/\r?\n/);
-  const newLines = patched.split(/\r?\n/);
-  const changes = diff(oldLines, newLines);
+// ---------------------------------------------------------------------------
+// 2. Agent Tools
+// ---------------------------------------------------------------------------
 
-  return changes
-    .map(([op, line]) => {
-      const prefix = op === 1 ? '+ ' : op === -1 ? '- ' : '  ';
-      return `${prefix}${line}`;
-    })
-    .join('\n');
-}
-
-const DESIGN_TOKENS: Record<string, string> = {
-  '#b0b0b0': 'bg-surface-muted text-ink-primary',
-  '12px': 'p-3',
-  buttonBase: 'inline-flex items-center gap-2 rounded-md border-0 cursor-pointer',
-};
-
-// 3. Tools
 const readComponentFile = tool({
-  description: 'Read a .tsx/.jsx component file from the current workspace.',
+  description: 'Reads a local .tsx or .jsx component file from the workspace.',
   inputSchema: z.object({
-    filePath: z.string().describe('Relative path to the component file, e.g. "./sample-card.tsx"'),
+    filePath: z.string().describe('Relative path to the component file.'),
   }),
   execute: async ({ filePath }) => {
     const resolved = path.resolve(process.cwd(), filePath);
     if (!resolved.startsWith(process.cwd())) {
-      return { error: 'Path outside workspace is not allowed.' };
+      return { error: 'Access denied: file path is outside the project directory.' };
+    }
+    if (!fs.existsSync(resolved)) {
+      return { error: `File not found: ${filePath}` };
     }
     const content = fs.readFileSync(resolved, 'utf8');
-    console.log(`\n [readComponentFile] -> ${filePath} (${content.length} chars)`);
     return { filePath, content };
   },
 });
 
 const inspectComponentJsx = tool({
-  description: 'Audit React TSX code for WCAG and inline-style violations.',
+  description:
+    'Runs deterministic TypeScript AST inspection for WCAG 2.2, ARIA, form label, and design-token violations.',
   inputSchema: z.object({
-    tsxCode: z.string(),
+    code: z.string().describe('The TSX source code to inspect.'),
+    fileName: z.string().optional().describe('Optional file name for diagnostics.'),
   }),
-  execute: async ({ tsxCode }) => {
-    const findings = inspectJsxAst(tsxCode);
-    console.log(`\n [inspectComponentJsx] -> ${findings.length} violation(s)`);
-    return { findings };
+  execute: async ({ code, fileName }) => {
+    const issues = scanJsxAccessibility(code, fileName ?? 'component.tsx');
+    return {
+      issueCount: issues.length,
+      issues,
+    };
   },
 });
 
 const lookupDesignTokens = tool({
-  description: 'Look up approved design-system Tailwind token classes.',
+  description:
+    'Returns approved WCAG AA design-system utility classes and semantic tokens for surfaces, text, buttons, inputs, and focus rings.',
   inputSchema: z.object({
-    query: z.string(),
+    category: z
+      .enum(['all', 'surface', 'text', 'button', 'form', 'focus'])
+      .optional()
+      .describe('Token category to query.'),
   }),
-  execute: async ({ query }) => {
-    console.log(`\n [lookupDesignTokens] -> "${query}"`);
-    return { tokens: DESIGN_TOKENS };
+  execute: async ({ category = 'all' }) => {
+    const tokens = {
+      surface: {
+        card: 'rounded-xl border border-slate-200 bg-white p-6 shadow-sm',
+        muted: 'rounded-lg bg-slate-50 p-4 border border-slate-200',
+      },
+      text: {
+        heading: 'text-lg font-semibold text-slate-900',
+        body: 'text-sm text-slate-700',
+        muted: 'text-xs text-slate-600',
+      },
+      button: {
+        primary:
+          'inline-flex items-center justify-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
+        secondary:
+          'inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
+      },
+      form: {
+        label: 'block text-sm font-medium text-slate-800 mb-1',
+        input:
+          'block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-500',
+      },
+      focus: {
+        ring: 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2',
+      },
+    };
+
+    if (category === 'all') return tokens;
+    return { [category]: tokens[category] };
   },
 });
 
 const verifyPatch = tool({
-  description: 'Verify patched TSX compiles cleanly and has zero remaining AST violations; returns a line diff.',
+  description:
+    'Verifies a proposed TSX patch by checking TypeScript transpilation and re-running the deterministic WCAG/ARIA AST scanner.',
   inputSchema: z.object({
-    filePath: z.string(),
-    originalCode: z.string(),
-    patchedCode: z.string(),
+    patchedCode: z.string().describe('The proposed remediated TSX source code.'),
+    fileName: z.string().optional().describe('Optional file name.'),
   }),
-  execute: async ({ filePath, originalCode, patchedCode }) => {
+  execute: async ({ patchedCode, fileName }) => {
+    const targetName = fileName ?? 'component.tsx';
+
     const transpiled = ts.transpileModule(patchedCode, {
-      compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 },
+      fileName: targetName,
       reportDiagnostics: true,
+      compilerOptions: {
+        jsx: ts.JsxEmit.ReactJSX,
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+      },
     });
+
     const syntaxErrors = (transpiled.diagnostics ?? []).map((d) =>
       ts.flattenDiagnosticMessageText(d.messageText, '\n')
     );
-    const remainingIssues = inspectJsxAst(patchedCode);
+
+    const remainingIssues = scanJsxAccessibility(patchedCode, targetName);
     const passed = syntaxErrors.length === 0 && remainingIssues.length === 0;
-    const diff = computeLineDiff(originalCode, patchedCode);
 
-    if (passed) {
-      lastVerifiedPatch = { filePath, code: patchedCode, diff };
-    }
-
-    console.log(`\n✅ [verifyPatch] -> passed=${passed}`);
-    return { passed, syntaxErrors, remainingIssues, diff };
+    return {
+      passed,
+      syntaxErrors,
+      remainingIssues,
+    };
   },
 });
 
 const applyVerifiedPatch = tool({
   description:
-    'Applies a previously verified component patch to disk unless --dry-run was passed.',
+    'Writes a verified component patch to disk unless --dry-run was passed on the command line.',
   inputSchema: z.object({
-    filePath: z.string().describe('Path to the component file to update.'),
+    filePath: z.string().describe('Relative path to the component file to update.'),
     patchedCode: z.string().describe('The verified component source code.'),
   }),
   execute: async ({ filePath, patchedCode }) => {
@@ -171,31 +389,44 @@ const applyVerifiedPatch = tool({
     if (dryRun) {
       return {
         applied: false,
-        filePath: resolved,
-        reason: 'Skipped disk write because --dry-run was passed.',
+        filePath,
+        reason: 'Preview only: skipped writing to disk because --dry-run was passed.',
       };
     }
 
     fs.writeFileSync(resolved, patchedCode, 'utf8');
     return {
       applied: true,
-      filePath: resolved,
+      filePath,
     };
   },
 });
 
-// 4. Agent
+// ---------------------------------------------------------------------------
+// 3. Autonomous ToolLoopAgent Definition
+// ---------------------------------------------------------------------------
+
 const agent = new ToolLoopAgent({
   model: google('gemini-3.5-flash-lite'),
-  instructions: `You are a Frontend WCAG & Design-System Audit Agent.
-    Workflow:
-    1. Call readComponentFile for the requested target path.
-    2. Call inspectComponentJsx on the file content.
-    3. Call lookupDesignTokens for any raw colors, spacing, or button styling needed.
-    4. Rewrite the component cleanly with zero inline style={{...}} props, semantic elements, and proper alt text.
-    5. Call verifyPatch with filePath, originalCode, and patchedCode. Fix any remainingIssues and re-verify until passed is true.
-    6. Call applyVerifiedPatch with filePath and patchedCode once verifyPatch returns passed: true (it will automatically respect --dry-run if set).
-    7. Summarize what changed and include the diff from verifyPatch.`,
+  stopWhen: stepCountIs(10),
+  instructions: `You are an autonomous WCAG 2.2 Level AA & Design-System Accessibility Engineer.
+
+Follow this exact workflow for every target component file:
+1. Call readComponentFile to load the target component.
+2. Call inspectComponentJsx on the component source code to identify all deterministic WCAG, ARIA, form, and inline-style issues.
+3. If zero issues are found, report that the component is already compliant and stop.
+4. Call lookupDesignTokens to retrieve approved design-system utility classes before writing fixes.
+5. Produce a minimal, idiomatic TypeScript/React patch that fixes every reported issue:
+   - Replace clickable non-interactive tags (<div onClick>, <span onClick>, etc.) with semantic <button type="button"> elements using approved button and focus-ring tokens.
+   - Add explicit type="button" (or type="submit" inside forms) to <button> elements missing a type.
+   - Associate every <input>, <select>, and <textarea> with a visible <label htmlFor="..."> and matching id (or aria-label if visually compact), styled with approved form tokens.
+   - Add meaningful alt text (or alt="" for purely decorative images) on <img> elements.
+   - Replace inline style={{...}} props with approved design-system Tailwind classes.
+   - Remove positive tabIndex values (use 0 or -1), remove aria-hidden="true" from focusable controls, and strip redundant ARIA roles on native elements.
+   - Preserve all existing component props, TypeScript types, state, and behavior.
+6. Call verifyPatch with patchedCode. If passed is false, fix the reported syntaxErrors or remainingIssues and re-verify until passed is true.
+7. Once verifyPatch returns passed: true, call applyVerifiedPatch with filePath and patchedCode.
+8. Give a concise summary of the WCAG rules fixed and note whether changes were written to disk or skipped due to --dry-run.`,
   tools: {
     readComponentFile,
     inspectComponentJsx,
@@ -203,33 +434,33 @@ const agent = new ToolLoopAgent({
     verifyPatch,
     applyVerifiedPatch,
   },
-  stopWhen: stepCountIs(10)
 });
+
+// ---------------------------------------------------------------------------
+// 4. CLI Entry Point
+// ---------------------------------------------------------------------------
 
 async function main() {
   const targetArg = process.argv.find((a) => !a.startsWith('-') && a.endsWith('.tsx'));
-  const targetFile = targetArg ?? './sample-card.tsx';
+  const targetFile = targetArg ?? 'sample-card.tsx';
 
   if (!fs.existsSync(path.resolve(process.cwd(), targetFile))) {
-    fs.writeFileSync(
-      path.resolve(process.cwd(), targetFile),
-      `export function Card({ onSave }: { onSave: () => void }) {
-        return (
-          <div onClick={onSave} style={{ padding: '12px', backgroundColor: '#b0b0b0' }}>
-            <img src="/icon.png" />
-            <span>Save item</span>
-          </div>
-        );
-      }`,
-      'utf8'
-    );
+    console.error(`Target file not found: ${targetFile}`);
+    process.exit(1);
   }
 
+  console.log(
+    `Auditing ${targetFile} (${dryRun ? 'dry-run preview mode' : 'write-to-disk mode'})...\n`
+  );
+
   const result = await agent.generate({
-    prompt: `Audit and prepare a verified patch for ${targetFile}.`,
+    prompt: `Audit and remediate WCAG 2.2 & design-system issues in "${targetFile}".`,
   });
 
-  console.log('\n [Final Report]:\n', result.text);
+  console.log(result.text);
 }
 
-main();
+main().catch((err) => {
+  console.error('Agent execution failed:', err);
+  process.exit(1);
+});
