@@ -1,10 +1,12 @@
-# Frontend WCAG 2.2 & Design-System Audit Agent
+# Frontend WCAG 2.2 & Design-System Remediation Agent
 
 An autonomous TypeScript CLI agent that scans React/TSX components for WCAG 2.2 Level AA accessibility issues and design-system token drift, proposes fixes with Gemini via the Vercel AI SDK, and verifies proposed patches with the TypeScript compiler and deterministic AST rules.
 
 ## Scope When Used As-Is
 
 Out of the box, the agent checks a defined set of static patterns in React/TSX source; it is not a complete WCAG 2.2 audit. It does not run the application or verify rendered layouts, runtime interactions, or behavior with assistive technology. Contrast checks are limited to recognized literal utility classes and colors in `TOKEN_HEX_MAP`; dynamic or unknown colors are skipped. Treat findings and suggested fixes as assistance, and validate the application separately.
+
+Still working on updates to add axe-core for stronger rules.
 
 ## Quick Start
 
