@@ -5,7 +5,7 @@ import { ToolLoopAgent, tool, stepCountIs } from 'ai';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
 import { DESIGN_TOKENS } from './src/config/design-tokens.js';
-import { scanJsxAccessibility } from './src/rules/index.js';
+import { scanHtmlAccessibility, scanJsxDesignSystem } from './src/rules/index.js';
 
 export type { AuditIssue } from './src/rules/index.js';
 
@@ -14,6 +14,7 @@ const google = createGoogleGenerativeAI({
 });
 
 const dryRun = process.argv.includes('--dry-run');
+let configuredRenderedHtml: string | undefined;
 
 // ---------------------------------------------------------------------------
 // 1. Agent Tools
@@ -39,15 +40,22 @@ const readComponentFile = tool({
 
 const inspectComponentJsx = tool({
   description:
-    'Runs deterministic TypeScript AST inspection for WCAG 2.2, ARIA, form label, and design-token violations.',
+    'Checks TSX design-system conventions and, when renderedHtml is supplied, audits the rendered DOM with axe-core.',
   inputSchema: z.object({
     code: z.string().describe('The TSX source code to inspect.'),
     fileName: z.string().optional().describe('Optional file name for diagnostics.'),
+    renderedHtml: z.string().optional().describe('Rendered HTML for a complete axe-core DOM audit.'),
   }),
-  execute: async ({ code, fileName }) => {
-    const issues = scanJsxAccessibility(code, fileName ?? 'component.tsx');
+  execute: async ({ code, fileName, renderedHtml }) => {
+    const axeHtml = renderedHtml ?? configuredRenderedHtml;
+    const sourceIssues = scanJsxDesignSystem(code, fileName ?? 'component.tsx');
+    const axeAudit = axeHtml === undefined ? undefined : await scanHtmlAccessibility(axeHtml);
+    const axeIssues = axeAudit?.issues ?? [];
+    const issues = [...axeIssues, ...sourceIssues];
     return {
       issueCount: issues.length,
+      axeScanned: axeHtml !== undefined,
+      axeIncompleteRules: axeAudit?.incompleteRules ?? [],
       issues,
     };
   },
@@ -70,12 +78,13 @@ const lookupDesignTokens = tool({
 
 const verifyPatch = tool({
   description:
-    'Verifies a proposed TSX patch by checking TypeScript transpilation and re-running the deterministic WCAG/ARIA AST scanner.',
+    'Verifies a proposed TSX patch by checking TypeScript transpilation and source-level design-system rules. Pass newly rendered HTML to also run axe-core.',
   inputSchema: z.object({
     patchedCode: z.string().describe('The proposed remediated TSX source code.'),
     fileName: z.string().optional().describe('Optional file name.'),
+    renderedHtml: z.string().optional().describe('Newly rendered HTML for the patched component.'),
   }),
-  execute: async ({ patchedCode, fileName }) => {
+  execute: async ({ patchedCode, fileName, renderedHtml }) => {
     const targetName = fileName ?? 'component.tsx';
 
     const transpiled = ts.transpileModule(patchedCode, {
@@ -92,11 +101,17 @@ const verifyPatch = tool({
       ts.flattenDiagnosticMessageText(d.messageText, '\n')
     );
 
-    const remainingIssues = scanJsxAccessibility(patchedCode, targetName);
+    const sourceIssues = scanJsxDesignSystem(patchedCode, targetName);
+    const axeAudit =
+      renderedHtml === undefined ? undefined : await scanHtmlAccessibility(renderedHtml);
+    const axeIssues = axeAudit?.issues ?? [];
+    const remainingIssues = [...axeIssues, ...sourceIssues];
     const passed = syntaxErrors.length === 0 && remainingIssues.length === 0;
 
     return {
       passed,
+      axeScanned: renderedHtml !== undefined,
+      axeIncompleteRules: axeAudit?.incompleteRules ?? [],
       syntaxErrors,
       remainingIssues,
     };
@@ -143,21 +158,14 @@ const agent = new ToolLoopAgent({
 
 Follow this exact workflow for every target component file:
 1. Call readComponentFile to load the target component.
-2. Call inspectComponentJsx on the component source code to identify all deterministic WCAG, ARIA, form, and inline-style issues.
-3. If zero issues are found, report that the component is already compliant and stop.
-4. Call lookupDesignTokens to retrieve approved design-system utility classes before writing fixes.
-5. Produce a minimal, idiomatic TypeScript/React patch that fixes every reported issue:
-   - Replace clickable non-interactive tags (<div onClick>, <span onClick>, etc.) with semantic <button type="button"> elements using approved button and focus-ring tokens.
-   - Add explicit type="button" (or type="submit" inside forms) to <button> elements missing a type.
-   - Associate every <input>, <select>, and <textarea> with a visible <label htmlFor="..."> and matching id (or aria-label if visually compact), styled with approved form tokens.
-   - Add meaningful alt text (or alt="" for purely decorative images) on <img> elements.
-   - Replace inline style={{...}} props with approved design-system Tailwind classes.
-   - Remove positive tabIndex values (use 0 or -1), remove aria-hidden="true" from focusable controls, and strip redundant ARIA roles on native elements.
-   - Preserve all existing component props, TypeScript types, state, and behavior.
-   - Fix any LOW_CONTRAST issues by choosing text-* tokens that meet WCAG 2.2 AA contrast (>= 4.5:1 normal text, >= 3:1 large text/headings) against the element's background.
-6. Call verifyPatch with patchedCode. If passed is false, fix the reported syntaxErrors or remainingIssues and re-verify until passed is true.
-7. Once verifyPatch returns passed: true, call applyVerifiedPatch with filePath and patchedCode.
-8. Give a concise summary of the WCAG rules fixed and note whether changes were written to disk or skipped due to --dry-run.`,
+2. Call inspectComponentJsx on the component source code. It runs axe-core against rendered HTML when the user supplied it, plus source-level design-token checks.
+3. If axeScanned is false, make clear that no rendered-DOM WCAG audit was run; source checks alone cannot establish accessibility compliance. If there are no issues, report only that no source-level issues were found.
+4. Report axeIncompleteRules as requiring manual or real-browser review. If zero issues are found and axeScanned is true, report only that axe found no violations in the supplied rendered HTML; disclose any incomplete checks.
+5. Call lookupDesignTokens to retrieve approved design-system utility classes before writing fixes.
+6. Produce a minimal, idiomatic TypeScript/React patch that fixes the reported axe-core and source-level design-system issues. Preserve existing props, types, state, and behavior.
+7. Call verifyPatch with patchedCode. If passed is false, fix syntaxErrors or remainingIssues and re-verify. If rendered HTML for the patched component is available, pass it so axe-core can verify the updated DOM; never reuse stale pre-patch HTML as verification. Report axeIncompleteRules for browser/manual follow-up.
+8. Once verifyPatch returns passed: true, call applyVerifiedPatch with filePath and patchedCode.
+9. Give a concise summary of the issues fixed, whether axe-core audited the initial and patched DOM, and whether changes were written or skipped due to --dry-run.`,
   tools: {
     readComponentFile,
     inspectComponentJsx,
@@ -174,14 +182,29 @@ Follow this exact workflow for every target component file:
 async function main() {
   const targetArg = process.argv.find((a) => !a.startsWith('-') && a.endsWith('.tsx'));
   const targetFile = targetArg ?? 'sample-card.tsx';
+  const htmlFlagIndex = process.argv.indexOf('--html');
+  const htmlPath = htmlFlagIndex < 0 ? undefined : process.argv[htmlFlagIndex + 1];
 
   if (!fs.existsSync(path.resolve(process.cwd(), targetFile))) {
     console.error(`Target file not found: ${targetFile}`);
     process.exit(1);
   }
 
+  if (htmlFlagIndex >= 0) {
+    if (!htmlPath || htmlPath.startsWith('-')) {
+      console.error('Expected a rendered HTML file path after --html.');
+      process.exit(1);
+    }
+    const resolvedHtmlPath = path.resolve(process.cwd(), htmlPath);
+    if (!fs.existsSync(resolvedHtmlPath)) {
+      console.error(`Rendered HTML file not found: ${htmlPath}`);
+      process.exit(1);
+    }
+    configuredRenderedHtml = fs.readFileSync(resolvedHtmlPath, 'utf8');
+  }
+
   console.log(
-    `Auditing ${targetFile} (${dryRun ? 'dry-run preview mode' : 'write-to-disk mode'})...\n`
+    `Auditing ${targetFile}${configuredRenderedHtml === undefined ? ' (source checks only; use --html for axe-core DOM audit)' : ' with axe-core DOM audit'} (${dryRun ? 'dry-run preview mode' : 'write-to-disk mode'})...\n`
   );
 
   const result = await agent.generate({

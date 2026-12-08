@@ -1,12 +1,10 @@
 # Accessibility Remediation Agent
 
-An autonomous TypeScript CLI agent that scans React/TSX components for WCAG 2.2 Level AA accessibility issues and design-system token drift, proposes fixes with Gemini via the Vercel AI SDK, and verifies proposed patches with the TypeScript compiler and deterministic AST rules.
+An autonomous TypeScript CLI agent that audits rendered HTML with axe-core, checks TSX source for design-system token drift, proposes fixes with Gemini via the Vercel AI SDK, and verifies proposed patches with the TypeScript compiler and deterministic source checks.
 
 ## Scope When Used As-Is
 
-Out of the box, the agent checks a defined set of static patterns in React/TSX source; it is not a complete WCAG 2.2 audit. It does not run the application or verify rendered layouts, runtime interactions, or behavior with assistive technology. Contrast checks are limited to recognized literal utility classes and colors in `TOKEN_HEX_MAP`; dynamic or unknown colors are skipped. Treat findings and suggested fixes as assistance, and validate the application separately.
-
-Still working on updates to add axe-core for stronger rules.
+axe-core checks the rendered DOM supplied with `--html`; the CLI does not execute components or start the application. Without rendered HTML, only source-level design-system checks run, and the result is not a WCAG audit. axe-core runs in jsdom, so browser-dependent checks can be returned as incomplete and must be reviewed in a real browser. Re-render and audit the updated component to verify a proposed patch; the CLI does not do this automatically. Contrast checks on TSX remain a heuristic limited to recognized literal utility classes and colors in `TOKEN_HEX_MAP`. Treat findings and suggested fixes as assistance, and validate the application separately.
 
 ## Quick Start
 
@@ -19,6 +17,9 @@ npm run wcag-audit
 
 # Audit a particular TSX file without writing changes
 npx tsx audit-agent.ts --dry-run ./path/to/Component.tsx
+
+# Audit a component using its rendered HTML with axe-core
+npx tsx audit-agent.ts --dry-run ./path/to/Component.tsx --html ./path/to/rendered-component.html
 
 # Run deterministic rule tests and type-check
 npm test
@@ -37,22 +38,23 @@ src/
   rules/
     types.ts                   Rule and issue types
     helpers.ts                 Shared TypeScript JSX AST helpers
-    accessibility.ts           Built-in structural accessibility checks
+    accessibility.ts           Source-level design-system checks
+    axe.ts                     axe-core audit for rendered HTML using jsdom
     contrast.ts                WCAG contrast rule and luminance math
-    index.ts                   Rule registry and AST traversal
+    index.ts                   Source-level checks and axe-core export
     index.test.ts              Deterministic scanner tests
 sample-card.tsx                Example component
 ```
 
 ## Customize the Rules
 
-Rules run deterministically before a proposed patch is accepted, so a custom rule can block a patch that still has the issue. Start in [`src/rules/accessibility.ts`](./src/rules/accessibility.ts) to edit the built-in checks. Each entry in `ACCESSIBILITY_RULES` has an `id`, a short `description`, and a `check(context)` function. The context provides:
+axe-core owns the rendered-DOM accessibility rule set. To audit, provide the component's rendered HTML with `--html` (or call `scanHtmlAccessibility` directly); it returns violations and the IDs of checks axe-core could not fully evaluate. axe-core findings include the rule ID, impact, and WCAG criteria where available. To add project-specific source checks, start in [`src/rules/accessibility.ts`](./src/rules/accessibility.ts); each entry in `DESIGN_SYSTEM_RULES` has an `id`, a short `description`, and a `check(context)` function. The context provides:
 
 - `opening`: the JSX opening or self-closing element.
 - `parentElement`: the enclosing JSX element, when available.
 - `sourceFile`, `tagName`, and 1-based `line`.
 
-Use the shared helpers from [`src/rules/helpers.ts`](./src/rules/helpers.ts) for reading JSX attributes and classes. A rule returns an array of issues; return an empty array when it does not apply.
+Use the shared helpers from [`src/rules/helpers.ts`](./src/rules/helpers.ts) for reading JSX attributes and classes. A source-level rule returns an array of issues; return an empty array when it does not apply. Do not duplicate WCAG rules that axe-core checks on the rendered DOM.
 
 To add a separate rule module:
 
@@ -64,22 +66,18 @@ Use [`src/config/design-tokens.ts`](./src/config/design-tokens.ts) to maintain t
 
 Run `npm test` and `npx tsc --noEmit` after changing rules or tokens.
 
-## Built-in Rules
+## Audits
+
+The axe-core audit reports violations found in the supplied rendered HTML, including the affected element, rule help, impact, and mapped WCAG success criteria. `scanHtmlAccessibility(html)` is asynchronous and can also be used from another integration that already has rendered markup. Its result includes `incompleteRules`; these require manual or browser-based review, not a pass.
+
+The TSX scanner is retained only for source-specific design-system checks:
 
 | Rule ID | WCAG / purpose | What it catches |
 | :--- | :--- | :--- |
-| `MISSING_ALT` | 1.1.1 Non-text Content | Images without an `alt` attribute. |
-| `MISSING_FORM_LABEL` | 1.3.1 / 4.1.2 | Form controls without a label, `id`, `aria-label`, or `aria-labelledby`. |
-| `NON_INTERACTIVE_CLICK` | 2.1.1 / 4.1.2 | Clickable non-interactive elements lacking a role or keyboard handler. |
-| `MISSING_BUTTON_TYPE` | 4.1.2 Name, Role, Value | Buttons without an explicit `type`. |
-| `POSITIVE_TAB_INDEX` | 2.4.3 Focus Order | Numeric `tabIndex` values greater than zero. |
-| `HIDDEN_FOCUSABLE` | 4.1.2 Name, Role, Value | Focusable controls marked `aria-hidden="true"`. |
-| `REDUNDANT_ROLE` | 4.1.2 Name, Role, Value | Redundant native roles, such as `role="button"` on a button. |
-| `EMPTY_HEADING` | 2.4.6 Headings and Labels | Headings without children or accessible labels. |
 | `INLINE_STYLE` | Design-system compliance | Inline `style` props that bypass design tokens. |
-| `LOW_CONTRAST` | 1.4.3 Contrast (Minimum) | Known `text-*` and `bg-*` token pairs below 4.5:1 for normal text or 3:1 for large text. |
+| `LOW_CONTRAST` | Design-system contrast heuristic | Known `text-*` and `bg-*` token pairs below the AA contrast thresholds. |
 
-Contrast checks only work for literal class strings and colors present in `TOKEN_HEX_MAP`. They use a white canvas fallback if no known ancestor background is found.
+Contrast checks only work for literal class strings and colors present in `TOKEN_HEX_MAP`. They use a white canvas fallback if no known ancestor background is found. They supplement but do not replace axe-core's rendered-DOM checks.
 
 ## Example Agent Run
 

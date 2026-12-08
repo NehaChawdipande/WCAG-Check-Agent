@@ -1,14 +1,20 @@
 import * as ts from 'typescript';
-import { ACCESSIBILITY_RULES } from './accessibility.js';
+import { DESIGN_SYSTEM_RULES } from './accessibility.js';
 import { LOW_CONTRAST_RULE } from './contrast.js';
 import type { AccessibilityRule, AuditIssue } from './types.js';
 import type { JsxOpening } from './types.js';
 
 export type { AccessibilityRule, AuditIssue, RuleContext } from './types.js';
+export { scanHtmlAccessibility } from './axe.js';
+export type { HtmlAccessibilityAudit } from './axe.js';
 
-export const RULES: AccessibilityRule[] = [...ACCESSIBILITY_RULES, LOW_CONTRAST_RULE];
+export const RULES: AccessibilityRule[] = [...DESIGN_SYSTEM_RULES, LOW_CONTRAST_RULE];
 
-export function scanJsxAccessibility(sourceCode: string, fileName = 'component.tsx'): AuditIssue[] {
+/**
+ * Checks TSX-only design-system conventions. WCAG accessibility checks run
+ * against rendered HTML through scanHtmlAccessibility.
+ */
+export function scanJsxDesignSystem(sourceCode: string, fileName = 'component.tsx'): AuditIssue[] {
   const sourceFile = ts.createSourceFile(
     fileName,
     sourceCode,

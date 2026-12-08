@@ -16,10 +16,13 @@
   "dependencies": {
     "@ai-sdk/google": "^4.0.133",
     "ai": "^7.1.1",
+    "axe-core": "^4.14.1",
+    "jsdom": "^29.1.1",
     "typescript": "^5.7.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^22.20.7",
     "tsx": "^4.19.0"
   }

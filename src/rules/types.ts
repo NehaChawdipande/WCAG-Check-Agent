@@ -3,8 +3,9 @@ import type * as ts from 'typescript';
 export interface AuditIssue {
   rule: string;
   wcag: string;
-  line: number;
+  line?: number;
   message: string;
+  impact?: string;
 }
 
 export type JsxOpening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;

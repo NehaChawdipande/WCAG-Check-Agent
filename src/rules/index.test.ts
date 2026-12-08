@@ -1,36 +1,51 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { scanJsxAccessibility } from './index.js';
+import { scanHtmlAccessibility } from './axe.js';
+import { scanJsxDesignSystem } from './index.js';
 
-test('scanner runs the registered accessibility checks', () => {
-  const issues = scanJsxAccessibility(`
-    <div onClick={save}>
-      <img src="/icon.png" />
-      <button role="button"><input /></button>
-      <a role="link" tabIndex={2} aria-hidden="true" />
-      <p style={{ color: 'red' }} />
-      <h2 />
-    </div>
+test('axe-core reports rendered DOM accessibility violations', async () => {
+  const { issues } = await scanHtmlAccessibility(`<!doctype html>
+    <html lang="en">
+      <head><title>Audit fixture</title></head>
+      <body>
+        <main>
+          <img src="/icon.png">
+          <button></button>
+          <input type="text">
+        </main>
+      </body>
+    </html>
+  `);
+  const rules = new Set(issues.map((item) => item.rule));
+
+  assert.ok(rules.has('axe:image-alt'));
+  assert.ok(rules.has('axe:button-name'));
+  assert.ok(rules.has('axe:label'));
+  assert.ok(issues.every((item) => item.wcag !== 'Accessibility'));
+});
+
+test('axe-core returns no violations for a basic accessible DOM', async () => {
+  const { issues } = await scanHtmlAccessibility(`<!doctype html>
+    <html lang="en">
+      <head><title>Audit fixture</title></head>
+      <body><main><h1>Welcome</h1><button type="button">Continue</button></main></body>
+    </html>
+  `);
+
+  assert.equal(issues.length, 0);
+});
+
+test('source scanner only reports supplemental design-system issues', () => {
+  const issues = scanJsxDesignSystem(`
+    <p style={{ color: 'red' }} />
   `);
   const ruleIds = new Set(issues.map((item) => item.rule));
 
-  for (const rule of [
-    'MISSING_ALT',
-    'INLINE_STYLE',
-    'MISSING_FORM_LABEL',
-    'MISSING_BUTTON_TYPE',
-    'NON_INTERACTIVE_CLICK',
-    'POSITIVE_TAB_INDEX',
-    'HIDDEN_FOCUSABLE',
-    'REDUNDANT_ROLE',
-    'EMPTY_HEADING',
-  ]) {
-    assert.ok(ruleIds.has(rule), `Expected ${rule} to be reported`);
-  }
+  assert.deepEqual([...ruleIds], ['INLINE_STYLE']);
 });
 
 test('contrast rule resolves inherited backgrounds and large-text thresholds', () => {
-  const issues = scanJsxAccessibility(`
+  const issues = scanJsxDesignSystem(`
     <div className="bg-white">
       <span className="text-slate-400">Small copy</span>
       <h2 className="text-slate-400">Large heading</h2>
