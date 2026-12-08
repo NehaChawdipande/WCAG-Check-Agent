@@ -1,4 +1,4 @@
-# Frontend WCAG 2.2 & Design-System Remediation Agent
+# Accessibility Remediation Agent
 
 An autonomous TypeScript CLI agent that scans React/TSX components for WCAG 2.2 Level AA accessibility issues and design-system token drift, proposes fixes with Gemini via the Vercel AI SDK, and verifies proposed patches with the TypeScript compiler and deterministic AST rules.
 
